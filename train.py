@@ -15,6 +15,8 @@ from utils.regression_trainer_cosine_multibatch import RegTrainer
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Train Swin + MAN')
+    parser.add_argument('--fusion-method', choices=['residual', 'gated'], default='gated',
+                        help='night fusion method; infer from checkpoint, otherwise residual')
     parser.add_argument('--model-name', choices=['swin_l_trans', 'swin_t_trans'],
                         default='swin_t_trans',
                         help='Swin-L has 24 attention blocks; Swin-T has 12')

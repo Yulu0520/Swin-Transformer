@@ -1,6 +1,7 @@
 """Compare baseline, DoRA, and optional dual-DoRA checkpoints."""
 
 import argparse
+import copy
 import csv
 import glob
 import math
@@ -25,6 +26,8 @@ from models.swin_dual_dora import (
 def parse_args():
     parser = argparse.ArgumentParser(
         description='Evaluate baseline, DoRA, and dual-DoRA checkpoints')
+    parser.add_argument('--fusion-method', choices=['residual', 'gated'], default=None,
+                        help='night fusion method; infer from checkpoint, otherwise residual')
     parser.add_argument('--model-name', choices=['swin_l_trans', 'swin_t_trans'],
                         default='swin_t_trans')
     parser.add_argument('--baseline-checkpoint', default='',
@@ -210,7 +213,15 @@ def build_dual_dora_model(args, checkpoint_path):
                 or checkpoint.get('output_stride') != 16):
             raise ValueError('Parallel checkpoint needs complete stride-16 MAN fusion weights')
     if contains_night:
-        model.enable_night_fusion()
+        inferred = ('gated' if any(key.startswith('night_fusion.gate.') for key in state)
+                    else 'residual')
+        recorded = checkpoint.get('fusion_method', inferred)
+        if recorded != inferred:
+            raise ValueError('Checkpoint fusion_method disagrees with gate weights')
+        requested = getattr(args, 'fusion_method', None)
+        if requested is not None and requested != inferred:
+            raise ValueError('--fusion-method differs from checkpoint fusion_method')
+        model.enable_night_fusion(fusion_method=inferred)
     model.load_state_dict(state)
     model.set_adapter_route(args.dual_route)
     return model
@@ -341,6 +352,8 @@ def write_results(rows, output_path):
     parent = os.path.dirname(os.path.abspath(output_path))
     os.makedirs(parent, exist_ok=True)
     fields = ['model', 'domain', 'subset', 'split', 'images', 'mae', 'rmse', 'checkpoint']
+    if any('fusion_method' in row for row in rows):
+        fields.append('fusion_method')
     with open(output_path, 'w', newline='', encoding='utf-8') as output_file:
         writer = csv.DictWriter(output_file, fieldnames=fields)
         writer.writeheader()
@@ -448,7 +461,10 @@ def evaluate_parallel(args, device):
         jobs.insert(0, ('before', before))
     rows, details = [], []
     for label, path in jobs:
-        model = build_dual_dora_model(args, path).to(device).eval()
+        model_args = copy.copy(args)
+        if label == 'before':
+            model_args.fusion_method = None
+        model = build_dual_dora_model(model_args, path).to(device).eval()
         for domain in args.domains:
             metrics = evaluate(model, os.path.join(args.data_root, domain, args.split),
                                args, device, label + ' ' + domain,
@@ -458,7 +474,8 @@ def evaluate_parallel(args, device):
                 groups.update(metrics['domain_metrics'])
             for subset, values in groups.items():
                 rows.append(dict(model=label, domain=domain, subset=subset, split=args.split,
-                                 checkpoint=path, **{k: values[k] for k in ('images', 'mae', 'rmse')}))
+                                 checkpoint=path, fusion_method=(model.night_fusion.fusion_method
+                                     if hasattr(model, 'night_fusion') else 'none'), **{k: values[k] for k in ('images', 'mae', 'rmse')}))
             for row in metrics['routing_rows']:
                 row['model'] = label
                 details.append(row)

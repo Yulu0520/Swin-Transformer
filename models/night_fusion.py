@@ -44,18 +44,30 @@ class NightPfaMdc(nn.Module):
 
 
 class ResidualNightFusion(nn.Module):
-    """C + alpha * H(concat(C, project(resize(M)))); output stays stride 16."""
+    """Residual or dynamically gated residual fusion; output stays stride 16."""
 
-    def __init__(self, alpha=0.1):
+    def __init__(self, alpha=0.1, fusion_method='residual'):
         super().__init__()
         if not math.isfinite(alpha) or alpha < 0:
             raise ValueError('Fusion alpha must be finite and nonnegative')
+        if fusion_method not in ('residual', 'gated'):
+            raise ValueError('Unknown fusion method: ' + str(fusion_method))
+        self.fusion_method = fusion_method
         self.project = nn.Conv2d(384, 512, kernel_size=1)
         self.update = nn.Sequential(
             nn.Conv2d(1024, 512, kernel_size=1),
             nn.GELU(),
             nn.Conv2d(512, 512, kernel_size=3, padding=1),
         )
+        if fusion_method == 'gated':
+            self.gate = nn.Sequential(
+                nn.Conv2d(1024, 128, kernel_size=1),
+                nn.GELU(),
+                nn.Conv2d(128, 512, kernel_size=1),
+                nn.Sigmoid(),
+            )
+            nn.init.zeros_(self.gate[2].weight)
+            nn.init.zeros_(self.gate[2].bias)
         self.alpha = nn.Parameter(torch.tensor(float(alpha)))
 
     def forward(self, crowd_features, multiscale_features):
@@ -63,5 +75,8 @@ class ResidualNightFusion(nn.Module):
             multiscale_features, size=crowd_features.shape[-2:],
             mode='bilinear', align_corners=False)
         multiscale_features = self.project(multiscale_features)
-        update = self.update(torch.cat((crowd_features, multiscale_features), dim=1))
+        combined = torch.cat((crowd_features, multiscale_features), dim=1)
+        update = self.update(combined)
+        if self.fusion_method == 'gated':
+            update = self.gate(combined) * update
         return crowd_features + self.alpha * update

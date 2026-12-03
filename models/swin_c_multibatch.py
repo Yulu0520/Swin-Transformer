@@ -192,14 +192,14 @@ class SwinTransMultiBatch(nn.Module):
         self.active_adapter_route = route
         return count
 
-    def enable_night_fusion(self, alpha=0.1):
+    def enable_night_fusion(self, alpha=0.1, fusion_method='residual'):
         """Attach optional night modules without changing existing MAN keys."""
         if hasattr(self, 'night_branch'):
             raise ValueError('Night fusion is already attached')
         channels = (192, 384) if self.variant == 'tiny' else (384, 768)
         reference = next(self.parameters())
         self.night_branch = NightPfaMdc(channels).to(reference)
-        self.night_fusion = ResidualNightFusion(alpha).to(reference)
+        self.night_fusion = ResidualNightFusion(alpha, fusion_method=fusion_method).to(reference)
 
     def enable_parallel_training(self, stage):
         if stage not in ('fusion', 'joint') or not hasattr(self, 'night_branch'):

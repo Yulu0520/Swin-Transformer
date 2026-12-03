@@ -30,6 +30,53 @@ night -> Swin/DoRA  -> stage4 -> feature_adapter + MAN -> resize stride16 -> C -
 兩種路徑共用既有 `reg_layer_0`，輸出仍是 `[B, 1, floor(H/16), floor(W/16)]`。
 這是起始實驗設計，並不保證優於原模型。
 
+### 可切換的夜間 Gated Fusion
+
+`--fusion-method residual|gated` 選擇夜間融合方式。未指定時，從有夜間模組的
+checkpoint 自動辨識；新建 Fusion 預設為原本的 `residual`。
+
+- `residual`：`F = C + alpha * H(concat(C, M))`。
+- `gated`：`F = C + alpha * G * H(concat(C, M))`。
+
+M 是完成尺寸對齊及 384→512 投影的 MDC 特徵。Gate 使用同一份
+`concat(C, M)`，依序執行 `Conv1x1(1024→128) → GELU → Conv1x1(128→512) → Sigmoid`，
+產生 `[B,512,H,W]` 權重。最後一層卷積 weight/bias 均為零初始化，初始 G=0.5。
+原本 alpha、Residual Update Network、PFA、MDC 與 MAN 保留。
+Fusion 階段會訓練 Gate；Joint 階段將 Gate 與其他夜間模組一同凍結，但仍可將梯度
+傳回 MAN。白天完全略過夜間模組。Loss、路由、學習率及其他超參數維持原設定。
+
+```bash
+# 從既有 DoRA1 / finetune 權重訓練 gated Fusion，再執行 Joint
+python train.py --stage parallel --fusion-method gated \
+  --dora1-checkpoint /path/to/dora1_or_finetune/best_model.pth \
+  --fusion-train-dir /path/to/SHA/night/train \
+  --fusion-val-dir /path/to/SHA/night/val \
+  --joint-train-dir /path/to/SHA/mix/train \
+  --joint-val-dir /path/to/SHA/mix/val \
+  --router-mode filename \
+  --dora-rank 12 --dora-alpha 12 --dora1-rank 8 --dora1-alpha 8
+
+# 單獨 Joint：自動從 Fusion 權重辨識 gated / residual
+python train.py --stage joint --fusion-checkpoint /path/to/fusion/best_epoch_001.pth \
+  --joint-train-dir /path/to/SHA/mix/train --joint-val-dir /path/to/SHA/mix/val \
+  --router-mode filename \
+  --dora-rank 12 --dora-alpha 12 --dora1-rank 8 --dora1-alpha 8
+
+# 推論可自動辨識；明確指定時必須與權重一致
+python test.py --parallel-checkpoint /path/to/joint/best_epoch_001.pth \
+  --fusion-method gated --router-mode filename \
+  --data-root /path/to/SHA --domains mix --split val \
+  --output-csv gated_summary.csv --routing-csv gated_routing.csv
+```
+
+單獨 Fusion 使用 `--stage fusion --fusion-method gated --dora1-checkpoint ...`，
+其餘參數同上。續訓使用原階段及 `--resume .../last_checkpoint.tar`，融合方式會自動辨識；
+明確指定不同方式會報錯。rank/alpha 必須符合來源權重。
+新 checkpoint 的頂層 metadata 與續訓 config 均記錄 `fusion_method`，state dict 保存全部 Gate 權重；
+推論摘要 CSV 也記錄融合方式。舊 residual 權重（包括無 metadata 的 state dict）仍可嚴格載入，
+不會默默補上 Gate；切換實驗應從 DoRA1/finetune 重新執行 Fusion。
+舊版本的訓練續訓檔仍受既有程式碼指紋檢查限制，不保證跨版本續訓；舊權重可用於推論。
+
 ### 五階段訓練
 
 | 階段 | 資料與路由 | 更新參數 |

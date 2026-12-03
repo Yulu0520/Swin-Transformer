@@ -30,7 +30,7 @@ class ParallelTrainer(FineTuneTrainer):
             raise ValueError('Use --resume for fusion weights; new fusion starts from MAN weights')
         model = build_dual_dora_model(model_args, source)
         if not contains_fusion:
-            model.enable_night_fusion(self.args.fusion_alpha)
+            model.enable_night_fusion(self.args.fusion_alpha, self.args.fusion_method)
         model.enable_parallel_training(self.args.stage)
         trainable = [name for name, p in model.named_parameters() if p.requires_grad]
         prefixes = (('night_branch.', 'night_fusion.') if self.args.stage == 'fusion' else
@@ -43,14 +43,23 @@ class ParallelTrainer(FineTuneTrainer):
         self.model.parallel_train_mode(self.args.stage)
 
     def checkpoint_metadata(self):
-        return dict(architecture=PARALLEL_ARCHITECTURE, output_stride=16)
+        return dict(architecture=PARALLEL_ARCHITECTURE, output_stride=16,
+                    fusion_method=self.model.night_fusion.fusion_method)
 
     def extra_config(self):
         root = Path(__file__).resolve().parents[1]
+        # Resolve auto before config validation (including resume).
+        if getattr(self.args, 'fusion_method', None) is None:
+            source = self.args.resume or self.args.dora1_checkpoint
+            checkpoint = load_training_checkpoint(source)
+            state = checkpoint.get('model_state_dict', checkpoint)
+            self.args.fusion_method = ('gated' if any(
+                key.startswith('night_fusion.gate.') for key in state) else 'residual')
         return dict(stage=self.args.stage, architecture=PARALLEL_ARCHITECTURE,
                     trainable_policy=('night_modules_v1' if self.args.stage == 'fusion' else
                                       'crowd_aware_and_regression_only_v1'),
                     fusion_alpha_init=self.args.fusion_alpha,
+                    fusion_method=self.args.fusion_method,
                     parallel_code_digests={name: file_digest(root / name) for name in (
                         'models/night_fusion.py', 'models/swin_c_multibatch.py',
                         'models/module_consistency_multibatch.py',

@@ -210,6 +210,18 @@ class ParallelTrainingTest(unittest.TestCase):
             checkpoint = load_training_checkpoint(fusion)
             self.assertEqual(checkpoint['stage'], 'fusion')
             self.assertEqual(checkpoint['output_stride'], 16)
+            expected_method = 'gated' if isinstance(self, GatedParallelTrainingTest) else 'residual'
+            self.assertEqual(checkpoint['fusion_method'], expected_method)
+            self.assertEqual(checkpoint['config']['fusion_method'], expected_method)
+            del checkpoint
+            fusion_last = Path(fusion).parent / 'last_checkpoint.tar'
+            fusion_resume = self.args(root, 'fusion', resume=fusion_last)
+            fusion_resume.fusion_method = None
+            fusion_resume.fusion_epochs = 2
+            fusion = train.run_stage(fusion_resume, 'fusion')
+            checkpoint = load_training_checkpoint(fusion_last)
+            self.assertEqual(checkpoint['epoch'], 2)
+            self.assertEqual(checkpoint['fusion_method'], expected_method)
             del checkpoint
             gc.collect()
             joint = train.run_stage(self.args(root, 'joint', fusion), 'joint')
@@ -231,6 +243,7 @@ class ParallelTrainingTest(unittest.TestCase):
             with (root / 'summary.csv').open() as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual(len(rows), 6)
+            self.assertEqual({row['fusion_method'] for row in rows}, {expected_method})
             self.assertEqual({row['subset'] for row in rows}, {'overall', 'day', 'night'})
             with (root / 'routing.csv').open() as stream:
                 rows = list(csv.DictReader(stream))
@@ -254,6 +267,56 @@ class ParallelTrainingTest(unittest.TestCase):
                 self.assertEqual(train.run_pipeline(args), ('base', 'dora', 'dora1', 'fusion', 'joint'))
             self.assertEqual([call.args[1] for call in run.call_args_list],
                              ['baseline', 'dora', 'dora1', 'fusion', 'joint'])
+
+
+class GatedParallelModelTest(ParallelModelTest):
+    def model(self):
+        from functools import partial
+        model = super().model()
+        model.enable_night_fusion = partial(model.enable_night_fusion, fusion_method='gated')
+        return model
+
+    def test_gate_initialization_formula_and_gradients(self):
+        from models.night_fusion import ResidualNightFusion
+        from torch.nn import functional as F
+        fusion = ResidualNightFusion(.1, 'gated')
+        c = torch.randn(2, 512, 4, 5, requires_grad=True)
+        m = torch.randn(2, 384, 8, 10, requires_grad=True)
+        combined = torch.cat((c, fusion.project(F.interpolate(
+            m, size=c.shape[-2:], mode='bilinear', align_corners=False))), 1)
+        gate = fusion.gate(combined)
+        self.assertEqual(gate.shape, c.shape)
+        torch.testing.assert_close(gate, torch.full_like(gate, .5), rtol=0, atol=0)
+        self.assertEqual(torch.count_nonzero(fusion.gate[2].weight).item(), 0)
+        self.assertEqual(torch.count_nonzero(fusion.gate[2].bias).item(), 0)
+        torch.testing.assert_close(fusion(c, m), c + .1 * .5 * fusion.update(combined))
+        fusion(c, m).square().mean().backward()
+        self.assertGreater(fusion.gate[2].weight.grad.abs().sum().item(), 0)
+        self.assertGreater(c.grad.abs().sum().item(), 0)
+        self.assertGreater(m.grad.abs().sum().item(), 0)
+        with torch.no_grad():
+            fusion.gate[2].weight.fill_(.01)
+        dynamic = fusion.gate(combined)
+        self.assertTrue(((dynamic > 0) & (dynamic < 1)).all())
+        self.assertGreater(dynamic.std().item(), 0)
+
+    def test_checkpoint_method_mismatch_is_rejected(self):
+        model = self.model()
+        model.enable_night_fusion()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'gated.pth'
+            torch.save(model.state_dict(), path)
+            args = model_args()
+            args.fusion_method = 'residual'
+            with self.assertRaisesRegex(ValueError, 'fusion-method'):
+                evaluation.build_dual_dora_model(args, path)
+
+
+class GatedParallelTrainingTest(ParallelTrainingTest):
+    def args(self, *args, **kwargs):
+        result = super().args(*args, **kwargs)
+        result.fusion_method = 'gated' if result.stage == 'fusion' and not result.resume else None
+        return result
 
 
 if __name__ == '__main__':

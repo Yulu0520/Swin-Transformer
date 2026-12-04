@@ -74,12 +74,16 @@ class Crowd(data.Dataset):
             name = os.path.basename(img_path).split('.')[0]
             return img, len(keypoints), name
 
-    def train_transform(self, img, keypoints):
+    def train_transform(self, img, keypoints, paired_img=None):
         """random crop image patch and find people in it"""
         wd, ht = img.size
+        if paired_img is not None and paired_img.size != img.size:
+            raise ValueError('Paired images must have identical dimensions')
         # assert len(keypoints) > 0
         if random.random() > 0.88:
             img = img.convert('L').convert('RGB')
+            if paired_img is not None:
+                paired_img = paired_img.convert('L').convert('RGB')
         re_size = random.random() * 0.5 + 0.75
         wdd = (int)(wd*re_size)
         htt = (int)(ht*re_size)
@@ -87,11 +91,15 @@ class Crowd(data.Dataset):
             wd = wdd
             ht = htt
             img = img.resize((wd, ht))
+            if paired_img is not None:
+                paired_img = paired_img.resize((wd, ht))
             keypoints = keypoints*re_size
         st_size = min(wd, ht)
         assert st_size >= self.c_size
         i, j, h, w = random_crop(ht, wd, self.c_size, self.c_size)
         img = F.crop(img, i, j, h, w)
+        if paired_img is not None:
+            paired_img = F.crop(paired_img, i, j, h, w)
         if len(keypoints) > 0:
             nearest_dis = np.clip(keypoints[:, 2], 4.0, 128.0)
 
@@ -109,10 +117,17 @@ class Crowd(data.Dataset):
         if len(keypoints) > 0:
             if random.random() > 0.5:
                 img = F.hflip(img)
+                if paired_img is not None:
+                    paired_img = F.hflip(paired_img)
                 keypoints[:, 0] = w - keypoints[:, 0]
         else:
             target = np.array([])
             if random.random() > 0.5:
                 img = F.hflip(img)
-        return self.trans(img), torch.from_numpy(keypoints.copy()).float(), \
-               torch.from_numpy(target.copy()).float(), st_size
+                if paired_img is not None:
+                    paired_img = F.hflip(paired_img)
+        result = (torch.from_numpy(keypoints.copy()).float(),
+                  torch.from_numpy(target.copy()).float(), st_size)
+        if paired_img is not None:
+            return self.trans(img), self.trans(paired_img), *result
+        return self.trans(img), *result

@@ -33,6 +33,9 @@ def parse_args():
                         help='DoRA checkpoint; defaults to the latest best_model*.pth')
     parser.add_argument('--dora1-checkpoint', default='',
                         help='optional parallel DoRA/DoRA1 checkpoint')
+    parser.add_argument('--fd-mode', choices=['off', 'night_only', 'all'], default=None,
+                        help='default: night_only for trained FD, otherwise off')
+    parser.add_argument('--fd-checkpoint', default='', help='evaluate FD checkpoint alone')
     parser.add_argument('--finetune-checkpoint', default='',
                         help='fine-tune ranked .pth or last_checkpoint.tar')
     parser.add_argument('--compare-before-after', action='store_true',
@@ -97,6 +100,8 @@ def resolve_checkpoint(explicit_path, checkpoint_root, model_name, stage):
 
 
 def build_model(args, checkpoint_path, expect_dora):
+    if getattr(args, 'fd_mode', None) not in (None, 'off'):
+        raise ValueError('Baseline/DoRA evaluation has no trained FD weights; use a dual FD checkpoint')
     checkpoint = load_checkpoint(checkpoint_path)
     if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
         if checkpoint.get('model_name', args.model_name) != args.model_name:
@@ -168,7 +173,7 @@ def build_dual_dora_model(args, checkpoint_path):
         if checkpoint.get('model_name', args.model_name) != args.model_name:
             raise ValueError(
                 '{} model name does not match --model-name'.format(checkpoint_path))
-        if checkpoint.get('stage') not in ('dora1', 'finetune'):
+        if checkpoint.get('stage') not in ('dora1', 'fd', 'finetune'):
             raise ValueError('{} is not a DoRA1/fine-tune checkpoint'.format(
                 checkpoint_path))
         if checkpoint.get('adapter_type') != 'parallel_dora_dora1':
@@ -202,7 +207,22 @@ def build_dual_dora_model(args, checkpoint_path):
     model.enable_dual_dora(
         dora_rank, dora_alpha, dora1_rank, dora1_alpha,
         active_route=args.dual_route)
+    fd_metadata = checkpoint.get('fd') if 'model_state_dict' in checkpoint else None
+    has_fd = any(key.startswith('fd.') for key in state)
+    if has_fd != bool(fd_metadata):
+        raise ValueError('FD weights and FD metadata must both be present')
+    if fd_metadata:
+        if fd_metadata.get('architecture') != 'parallel_cbam_v1':
+            raise ValueError('Unsupported FD architecture')
+        model.attach_fd(**fd_metadata['config'])
+        model.fd_trained = bool(fd_metadata['trained'])
+    # Strict loading rejects partial FD weights and unrelated missing keys.
     model.load_state_dict(state)
+    requested_mode = getattr(args, 'fd_mode', None)
+    model.fd_mode = requested_mode if requested_mode is not None else (
+        fd_metadata.get('mode', 'night_only') if fd_metadata else 'off')
+    if model.fd_mode != 'off' and not model.fd_trained:
+        raise ValueError('Requested FD mode requires trained FD weights')
     model.set_adapter_route(args.dual_route)
     return model
 
@@ -235,7 +255,16 @@ def route_from_filename(name):
     return 'day', 'dora1'
 
 
-def evaluate(model, data_dir, args, device, description,
+def evaluate(model, *args, **kwargs):
+    previous = getattr(model, 'adapter_route', None)
+    try:
+        return _evaluate(model, *args, **kwargs)
+    finally:
+        if previous is not None:
+            model.set_adapter_route(previous)
+
+
+def _evaluate(model, data_dir, args, device, description,
              router_mode='fixed', image_router=None, domain=None):
     if not os.path.isdir(data_dir):
         raise FileNotFoundError('Dataset directory not found: {}'.format(data_dir))
@@ -413,6 +442,31 @@ def main():
     rows = []
     routing_rows = []
 
+    if args.fd_checkpoint:
+        if args.finetune_checkpoint:
+            raise ValueError('Select either FD or fine-tune checkpoint')
+        checkpoint = load_checkpoint(args.fd_checkpoint)
+        if checkpoint.get('stage') != 'fd' or not checkpoint.get('fd', {}).get('trained'):
+            raise ValueError('--fd-checkpoint requires trained FD metadata')
+        for key in ('model_name', 'dora_rank', 'dora_alpha', 'dora1_rank', 'dora1_alpha'):
+            setattr(args, key, checkpoint[key])
+        model = build_dual_dora_model(args, args.fd_checkpoint).to(device).eval()
+        router = (load_day_night_router(args.router_checkpoint).to(device).eval()
+                  if args.router_mode == 'classifier' else None)
+        for domain in args.domains:
+            metrics = evaluate(model, os.path.join(args.data_root, domain, args.split),
+                               args, device, 'FD ' + domain, router_mode=args.router_mode,
+                               image_router=router, domain=domain)
+            rows.append(dict(model='fd_' + model.fd_mode, domain=domain, split=args.split,
+                             checkpoint=args.fd_checkpoint,
+                             **{key: metrics[key] for key in ('images', 'mae', 'rmse')}))
+            for detail in metrics['routing_rows']:
+                detail['model'] = 'fd_' + model.fd_mode
+                routing_rows.append(detail)
+        print_results(rows)
+        write_results(rows, args.output_csv)
+        write_routing_results(routing_rows, args.routing_csv)
+        return
     if args.finetune_checkpoint:
         evaluate_finetune_comparison(args, device)
         return

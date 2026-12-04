@@ -5,6 +5,8 @@ from torchvision.models import Swin_T_Weights, swin_t
 from torchvision.models.swin_transformer import SwinTransformer
 import os
 import re
+from contextlib import contextmanager
+from .feature_decomposition import FeatureDecomposition
 
 from .transformer_cosine_multibatch import (
     TransformerEncoder,
@@ -87,6 +89,10 @@ class SwinTransMultiBatch(nn.Module):
             output_channels = 768
         else:
             raise ValueError('Unknown Swin variant: {}'.format(variant))
+        self.fd = None
+        self.fd_mode = 'off'
+        self.fd_trained = False
+        self.adapter_route = 'baseline'
         self.variant = variant
         self.backbone_features = backbone.features
         self.backbone_norm = backbone.norm
@@ -116,7 +122,17 @@ class SwinTransMultiBatch(nn.Module):
             nn.Conv2d(128, 1, kernel_size=1),
         )
 
-    def forward(self, x):
+    def forward(self, x, *, route=None, fd_mode=None, fd_training=False):
+        # Per-call overrides restore adapter state even when forward raises.
+        if route is not None:
+            with self.route_context(route):
+                return self.forward(x, fd_mode=fd_mode, fd_training=fd_training)
+        mode = self.fd_mode if fd_mode is None else fd_mode
+        if mode not in ('off', 'night_only', 'all'):
+            raise ValueError('Unknown FD mode: ' + str(mode))
+        apply_fd = fd_training or mode == 'all' or (mode == 'night_only' and self.adapter_route == 'dora')
+        if apply_fd and (self.fd is None or (not fd_training and not self.fd_trained)):
+            raise ValueError('FD inference needs trained FD weights')
         input_h, input_w = x.shape[-2:]
         density_size = (input_h // 16, input_w // 16)
 
@@ -125,6 +141,11 @@ class SwinTransMultiBatch(nn.Module):
         x = self.backbone_norm(x)
         x = x.permute(0, 3, 1, 2).contiguous()
         x = self.feature_adapter(x)
+        decomposition = None
+        if apply_fd:
+            original = x
+            x, unique = self.fd(x, reconstruction=fd_training)
+            decomposition = dict(input=original, common=x, unique=unique)
 
         batch_size, channels, height, width = x.shape
         tokens = x.flatten(2).permute(2, 0, 1)
@@ -137,7 +158,8 @@ class SwinTransMultiBatch(nn.Module):
             x, size=density_size, mode="bilinear", align_corners=False
         )
         density = self.reg_layer_0(x)
-        return torch.relu(density), consistency_features
+        result = (torch.relu(density), consistency_features)
+        return (*result, decomposition) if fd_training else result
 
     def enable_dora(self, rank=4, alpha=4.0):
         """Freeze the clean baseline and adapt all backbone attention Q/V."""
@@ -150,6 +172,7 @@ class SwinTransMultiBatch(nn.Module):
             dora1_rank=4, dora1_alpha=4.0,
             active_route='dora1', trainable_route=None):
         """Attach mutually exclusive DoRA/DoRA1 branches to backbone Q/V."""
+        self.adapter_route = active_route
         count = add_swin_qv_dual_dora(
             self.backbone_features,
             dora_rank, dora_alpha, dora1_rank, dora1_alpha,
@@ -171,18 +194,53 @@ class SwinTransMultiBatch(nn.Module):
 
     def set_adapter_route(self, route):
         """Select baseline, DoRA, or DoRA1 for every Swin Q/V projection."""
-        return set_swin_adapter_route(self.backbone_features, route)
+        count = set_swin_adapter_route(self.backbone_features, route)
+        self.adapter_route = route
+        return count
 
-    def enable_finetune(self):
+    @contextmanager
+    def route_context(self, route):
+        previous = self.adapter_route
+        self.set_adapter_route(route)
+        try:
+            yield
+        finally:
+            self.set_adapter_route(previous)
+
+    def attach_fd(self, reduction_ratio=16, kernel_size=7, common_only=False):
+        if self.fd is not None:
+            raise ValueError('FD already attached')
+        self.fd_config = dict(reduction_ratio=reduction_ratio, kernel_size=kernel_size,
+                              common_only=common_only)
+        self.fd = FeatureDecomposition(**self.fd_config)
+
+    def enable_fd_training(self):
+        if self.fd is None:
+            raise ValueError('Attach FD before training')
+        self.requires_grad_(False)
+        self.fd.requires_grad_(True)
+
+    def fd_train_mode(self):
+        self.eval()
+        self.fd.train()
+
+    def enable_finetune(self, unfreeze_fd=False):
         """Train the shared MAN modules while keeping Swin and adapters fixed."""
         self.requires_grad_(False)
         for module in (self.feature_adapter, self.encoder, self.reg_layer_0):
             module.requires_grad_(True)
+        self.finetune_unfreeze_fd = unfreeze_fd
+        if unfreeze_fd:
+            if getattr(self, 'fd', None) is None:
+                raise ValueError('Cannot unfreeze Common without FD')
+            self.fd.common.requires_grad_(True)
 
     def finetune_train_mode(self):
         self.eval()
         for module in (self.feature_adapter, self.encoder, self.reg_layer_0):
             module.train()
+        if getattr(self, 'finetune_unfreeze_fd', False):
+            self.fd.common.train()
 
 
 def swin_t_trans(pretrained=True, pretrained_path=None):

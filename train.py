@@ -15,13 +15,34 @@ from utils.regression_trainer_cosine_multibatch import RegTrainer
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Train Swin + MAN')
+    parser.add_argument('--fd-enabled', action='store_true', help='include FD in --stage all')
+    parser.add_argument('--fd-checkpoint', default='', help='FD source for fine-tuning')
+    parser.add_argument('--fd-train-dir', default='', help='normal-light labeled training images; default data-dir/train')
+    parser.add_argument('--fd-paired-night-dir', default='',
+                        help='existing aligned night training images; skips physics degradation')
+    parser.add_argument('--fd-night-prefix', default='night_',
+                        help='night filename = prefix + normal filename; empty string for identical filenames')
+    parser.add_argument('--fd-night-val-dir', default='', help='required real night validation directory')
+    parser.add_argument('--fd-day-val-dir', default='', help='default data-dir/val')
+    parser.add_argument('--fd-mixed-val-dir', default='', help='required mixed validation directory')
+    parser.add_argument('--fd-reduction-ratio', type=int, default=16)
+    parser.add_argument('--fd-kernel-size', type=int, choices=[3, 7], default=7)
+    parser.add_argument('--fd-temperature', type=float, default=4.)
+    parser.add_argument('--fd-lambda-rec', type=float, default=1000.)
+    parser.add_argument('--fd-lambda-con', type=float, default=1000.)
+    parser.add_argument('--fd-route-mode', choices=['same_night', 'domain_specific'], default='same_night')
+    parser.add_argument('--fd-common-only', action='store_true', help='independent common-only density ablation; both FD weights must be zero')
+    parser.add_argument('--fd-lr', type=float, default=1e-4)
+    parser.add_argument('--fd-weight-decay', type=float, default=1e-5)
+    parser.add_argument('--fd-epochs', type=int, default=100)
+    parser.add_argument('--finetune-unfreeze-fd', action='store_true')
     parser.add_argument('--model-name', choices=['swin_l_trans', 'swin_t_trans'],
                         default='swin_t_trans',
                         help='Swin-L has 24 attention blocks; Swin-T has 12')
     parser.add_argument(
-        '--stage', choices=['all', 'both', 'baseline', 'dora', 'dora1', 'finetune'],
+        '--stage', choices=['all', 'both', 'baseline', 'dora', 'dora1', 'fd', 'finetune'],
         default='dora1',
-        help='all: baseline->DoRA->DoRA1->finetune; both: baseline->DoRA')
+        help='all: baseline->DoRA->DoRA1->[FD with --fd-enabled]->finetune; both: baseline->DoRA')
     
     parser.add_argument('--data-dir', default='/home/mmslab-1080/Desktop/img2img-turbo/SHA/day',
                         help='clean baseline root containing train/ and val/')
@@ -121,8 +142,8 @@ def parse_args():
             args.dora1_train_dir and args.dora1_val_dir):
         parser.error('--dora1-train-dir and --dora1-val-dir are required for '
                      'the DoRA1 stage')
-    if args.stage == 'finetune' and not (args.dora1_checkpoint or args.resume):
-        parser.error('--stage finetune needs --dora1-checkpoint or --resume')
+    if args.stage == 'finetune' and not (args.dora1_checkpoint or args.fd_checkpoint or args.resume):
+        parser.error('--stage finetune needs --dora1-checkpoint, --fd-checkpoint or --resume')
     if args.finetune_epochs <= 0 or not math.isfinite(args.finetune_lr) or args.finetune_lr <= 0:
         parser.error('fine-tune epochs and learning rate must be positive and finite')
     if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
@@ -157,6 +178,29 @@ def parse_args():
         parser.error('DoRA rank and alpha must be positive')
     if args.dora1_rank <= 0 or args.dora1_alpha <= 0:
         parser.error('DoRA1 rank and alpha must be positive')
+    if args.stage == 'fd' and not (args.dora1_checkpoint or args.resume):
+        parser.error('--stage fd needs --dora1-checkpoint or --resume')
+    if args.fd_checkpoint and args.stage != 'finetune':
+        parser.error('--fd-checkpoint is a fine-tune source; FD training starts from --dora1-checkpoint')
+    if args.fd_checkpoint and args.dora1_checkpoint:
+        parser.error('Select one fine-tune source checkpoint')
+    if args.fd_epochs <= 0 or args.fd_reduction_ratio <= 0 or args.fd_reduction_ratio > 512:
+        parser.error('FD epochs/reduction must be positive and reduction <= 512')
+    for name in ('fd_lr', 'fd_temperature'):
+        if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
+            parser.error(name + ' must be finite and positive')
+    for name in ('fd_weight_decay', 'fd_lambda_rec', 'fd_lambda_con'):
+        if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
+            parser.error(name + ' must be finite and nonnegative')
+    if args.stage == 'fd' or (args.stage == 'all' and args.fd_enabled):
+        if args.is_gray or args.downsample_ratio != 16:
+            parser.error('FD requires RGB and --downsample-ratio 16')
+        if not args.fd_night_val_dir or not args.fd_mixed_val_dir:
+            parser.error('FD needs explicit --fd-night-val-dir and --fd-mixed-val-dir (validation only)')
+        if args.router_mode == 'classifier' and not args.router_checkpoint:
+            parser.error('Mixed classifier validation needs --router-checkpoint')
+        if args.fd_common_only and (args.fd_lambda_rec or args.fd_lambda_con):
+            parser.error('Common-only density ablation requires both FD lambdas = 0')
     return args
 
 
@@ -184,23 +228,32 @@ def run_stage(args, stage, parent_checkpoint=''):
         stage_args.max_epoch = args.dora1_epochs
         stage_args.val_epoch = args.dora1_val_epoch
         stage_args.val_start = args.dora1_val_start
+    elif stage == 'fd':
+        stage_args.max_epoch = args.fd_epochs
+        stage_args.weight_decay = args.fd_weight_decay
     else:
         stage_args.max_epoch = args.finetune_epochs
     stage_args.save_dir = os.path.join(args.save_dir, args.model_name, stage)
     stage_args.lr = {
         'baseline': args.lr, 'dora': args.dora_lr, 'dora1': args.dora1_lr,
-        'finetune': args.finetune_lr,
+        'fd': args.fd_lr, 'finetune': args.finetune_lr,
     }[stage]
     if parent_checkpoint:
         if stage == 'dora':
             stage_args.baseline_checkpoint = parent_checkpoint
         elif stage == 'dora1':
             stage_args.dora_checkpoint = parent_checkpoint
-        elif stage == 'finetune':
+        elif stage == 'fd':
             stage_args.dora1_checkpoint = parent_checkpoint
+        elif stage == 'finetune':
+            stage_args.dora1_checkpoint = '' if args.fd_enabled else parent_checkpoint
+            stage_args.fd_checkpoint = parent_checkpoint if args.fd_enabled else ''
         stage_args.resume = ''
     seed_everything(stage_args.seed)
-    if stage == 'finetune':
+    if stage == 'fd':
+        from utils.fd_trainer import FDTrainer
+        trainer = FDTrainer(stage_args)
+    elif stage == 'finetune':
         from utils.finetune_trainer import FineTuneTrainer
         trainer = FineTuneTrainer(stage_args)
     else:
@@ -226,8 +279,10 @@ def run_pipeline(args):
         best_dora1 = run_stage(args, 'dora1', parent_checkpoint=best_dora)
         gc.collect()
         torch.cuda.empty_cache()
-        best_finetune = run_stage(args, 'finetune', parent_checkpoint=best_dora1)
-        return best_baseline, best_dora, best_dora1, best_finetune
+        best_fd = run_stage(args, 'fd', parent_checkpoint=best_dora1) if args.fd_enabled else best_dora1
+        best_finetune = run_stage(args, 'finetune', parent_checkpoint=best_fd)
+        return ((best_baseline, best_dora, best_dora1, best_fd, best_finetune) if args.fd_enabled
+                else (best_baseline, best_dora, best_dora1, best_finetune))
     return run_stage(args, args.stage)
 
 

@@ -91,6 +91,15 @@ def routed_collate(batch):
 
 
 def backward_routed_batch(model, batch, device, post_prob, criterion, count_weight):
+    previous = getattr(model, 'adapter_route', None)
+    try:
+        return _backward_routed_batch(model, batch, device, post_prob, criterion, count_weight)
+    finally:
+        if previous is not None:
+            model.set_adapter_route(previous)
+
+
+def _backward_routed_batch(model, batch, device, post_prob, criterion, count_weight):
     """Accumulate sample-weighted gradients before one optimizer step."""
     inputs, points, targets, sizes, routes = batch
     inputs, sizes = inputs.to(device), sizes.to(device)
@@ -155,7 +164,7 @@ class FineTuneTrainer(Trainer):
                        'dora1_alpha', 'lr', 'weight_decay', 'count_loss_weight',
                        'crop_size', 'downsample_ratio', 'is_gray', 'sigma',
                        'background_ratio', 'use_background', 'batch_size',
-                       'num_workers', 'seed', 'router_mode')
+                       'num_workers', 'seed', 'router_mode', 'finetune_unfreeze_fd')
         self.config = {key: getattr(args, key) for key in config_keys}
         logging.info('Fine-tune: fingerprinting train/val images and annotations')
         self.config.update(
@@ -172,7 +181,6 @@ class FineTuneTrainer(Trainer):
             schema_version=1,
         )
         if resumed:
-            validate_resume_config(resumed['config'], self.config)
             if args.max_epoch < resumed['epoch']:
                 raise ValueError('--finetune-epochs is less than the completed epoch')
             for row in resumed['ranking']:
@@ -181,17 +189,26 @@ class FineTuneTrainer(Trainer):
         logging.info('Fine-tune: hashing complete; loading frozen model/router')
         model_args = copy.copy(args)
         model_args.dual_route = 'dora1'
-        source = args.resume or args.dora1_checkpoint
+        source = args.resume or getattr(args, 'fd_checkpoint', '') or args.dora1_checkpoint
         source_state = resumed if resumed else load_training_checkpoint(source)
         if 'model_state_dict' in source_state:
-            if source_state.get('stage') != ('finetune' if resumed else 'dora1'):
-                raise ValueError('Fine-tune must start from a completed DoRA1 checkpoint')
+            if source_state.get('stage') not in (('finetune',) if resumed else ('dora1', 'fd')):
+                raise ValueError('Fine-tune must start from a completed DoRA1 or FD checkpoint')
             for key in ('model_name', 'dora_rank', 'dora_alpha', 'dora1_rank', 'dora1_alpha'):
                 if source_state.get(key) != getattr(args, key):
                     raise ValueError('Source checkpoint differs from --' + key.replace('_', '-'))
         del source_state
         self.model = build_dual_dora_model(model_args, source).to(self.device)
-        self.model.enable_finetune()
+        if getattr(self.model, 'fd', None) is not None:
+            source_metadata = load_training_checkpoint(source)['fd']
+            self.config.update(fd_config=self.model.fd_config, fd_mode=self.model.fd_mode,
+                               fd_route_mode=source_metadata.get('route_mode'))
+        if getattr(args, 'finetune_unfreeze_fd', False):
+            self.model.enable_finetune(unfreeze_fd=True)
+        else:
+            self.model.enable_finetune()
+        if resumed:
+            validate_resume_config(resumed['config'], self.config)
         logging.info('Fine-tune trainable parameters: %d / %d',
                      sum(p.numel() for p in self.model.parameters() if p.requires_grad),
                      sum(p.numel() for p in self.model.parameters()))
@@ -246,6 +263,10 @@ class FineTuneTrainer(Trainer):
     def weights(self, epoch):
         metadata = {key: getattr(self.args, key) for key in
                     ('model_name', 'dora_rank', 'dora_alpha', 'dora1_rank', 'dora1_alpha')}
+        if getattr(self.model, 'fd', None) is not None:
+            metadata['fd'] = dict(architecture='parallel_cbam_v1', config=self.model.fd_config,
+                                  trained=self.model.fd_trained, mode=self.model.fd_mode,
+                                  route_mode=self.config.get('fd_route_mode'))
         return dict(metadata, stage='finetune', adapter_type='parallel_dora_dora1',
                     epoch=epoch, model_state_dict=self.model.state_dict(),
                     config=self.config, origin=self.origin, origin_digest=self.origin_digest)

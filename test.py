@@ -210,7 +210,9 @@ def build_dual_dora_model(args, checkpoint_path):
                 or checkpoint.get('output_stride') != 16):
             raise ValueError('Parallel checkpoint needs complete stride-16 MAN fusion weights')
     if contains_night:
-        model.enable_night_fusion()
+        activation = checkpoint.get('fusion_activation',
+                                    checkpoint.get('config', {}).get('fusion_activation', 'gelu'))
+        model.enable_night_fusion(activation=activation)
     model.load_state_dict(state)
     model.set_adapter_route(args.dual_route)
     return model

@@ -13,6 +13,10 @@ import torch
 from utils.regression_trainer_cosine_multibatch import RegTrainer
 
 
+# Night fusion activation: "gelu", "relu", or "none". CLI overrides this value.
+DEFAULT_FUSION_ACTIVATION = "gelu"
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description='Train Swin + MAN')
     parser.add_argument('--model-name', choices=['swin_l_trans', 'swin_t_trans'],
@@ -49,6 +53,8 @@ def parse_args():
                         default='/home/mmslab-1080/Desktop/img2img-turbo/SHA/night/val')
     parser.add_argument('--fusion-epochs', type=int, default=50)
     parser.add_argument('--fusion-lr', type=float, default=1e-4)
+    parser.add_argument('--fusion-activation', choices=['gelu', 'relu', 'none'],
+                        default='gelu', help='night fusion activation; defaults to DEFAULT_FUSION_ACTIVATION in train.py')
     parser.add_argument('--fusion-alpha', type=float, default=0.1,
                         help='initial learnable residual fusion strength')
     parser.add_argument('--finetune-train-dir', '--joint-train-dir',
@@ -121,6 +127,11 @@ def parse_args():
                         help='weight of crop count L1; 0 restores the original objective')
     
     args = parser.parse_args()
+    args.fusion_activation_explicit = args.fusion_activation is not None
+    if args.fusion_activation is None:
+        args.fusion_activation = DEFAULT_FUSION_ACTIVATION
+    if args.fusion_activation not in ('gelu', 'relu', 'none'):
+        parser.error('DEFAULT_FUSION_ACTIVATION must be gelu, relu, or none')
     if args.stage in ('fusion', 'parallel') and not (args.dora1_checkpoint or args.resume):
         parser.error('--stage fusion/parallel needs --dora1-checkpoint or --resume')
     if args.stage == 'parallel' and args.resume:

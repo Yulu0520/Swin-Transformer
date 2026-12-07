@@ -30,6 +30,21 @@ night -> Swin/DoRA  -> stage4 -> feature_adapter + MAN -> resize stride16 -> C -
 兩種路徑共用既有 `reg_layer_0`，輸出仍是 `[B, 1, floor(H/16), floor(W/16)]`。
 這是起始實驗設計，並不保證優於原模型。
 
+### Fusion 激活函數控制
+
+可直接修改 `train.py` 頂部的 `DEFAULT_FUSION_ACTIVATION = "gelu"`，
+選擇 `"gelu"`、`"relu"` 或 `"none"`（Identity，無激活）。CLI 可覆寫此預設：
+
+```bash
+python train.py --stage fusion --dora1-checkpoint /path/to/best_model.pth --fusion-activation none
+```
+
+此設定只控制夜間 fusion 的 `1x1 Conv -> activation -> 3x3 Conv`，不影響其他模組。
+新 fusion 訓練使用所選設定；joint、測試及續訓自動沿用 checkpoint metadata，
+若 CLI 明確指定不同值則報錯。舊 checkpoint 缺少此欄位時視為 GELU。
+請保留包含 metadata 的完整 checkpoint；單獨的 state dict 無法辨識激活類型。
+舊續訓檔仍受既有程式指紋檢查限制，修改程式後不能保證可直接續訓。
+
 ### 五階段訓練
 
 | 階段 | 資料與路由 | 更新參數 |

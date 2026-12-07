@@ -46,14 +46,18 @@ class NightPfaMdc(nn.Module):
 class ResidualNightFusion(nn.Module):
     """C + alpha * H(concat(C, project(resize(M)))); output stays stride 16."""
 
-    def __init__(self, alpha=0.1):
+    def __init__(self, alpha=0.1, activation="gelu"):
         super().__init__()
         if not math.isfinite(alpha) or alpha < 0:
             raise ValueError('Fusion alpha must be finite and nonnegative')
+        activations = {'gelu': nn.GELU, 'relu': nn.ReLU, 'none': nn.Identity}
+        if activation not in activations:
+            raise ValueError('Fusion activation must be gelu, relu, or none')
+        self.activation = activation
         self.project = nn.Conv2d(384, 512, kernel_size=1)
         self.update = nn.Sequential(
             nn.Conv2d(1024, 512, kernel_size=1),
-            nn.GELU(),
+            activations[activation](),
             nn.Conv2d(512, 512, kernel_size=3, padding=1),
         )
         self.alpha = nn.Parameter(torch.tensor(float(alpha)))

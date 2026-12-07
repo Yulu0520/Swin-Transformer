@@ -38,6 +38,36 @@ class ParallelModelTest(unittest.TestCase):
             model.reg_layer_0[-1].bias.fill_(1.)
         return model
 
+    def test_activation_options_and_metadata_roundtrip(self):
+        from models.night_fusion import ResidualNightFusion
+        for name, kind in [('gelu', nn.GELU), ('relu', nn.ReLU), ('none', nn.Identity)]:
+            with self.subTest(activation=name):
+                fusion = ResidualNightFusion(activation=name)
+                self.assertIsInstance(fusion.update[1], kind)
+                crowd = torch.randn(1, 512, 4, 4, requires_grad=True)
+                output = fusion(crowd, torch.randn(1, 384, 8, 8))
+                output.square().mean().backward()
+                self.assertTrue(torch.isfinite(crowd.grad).all())
+                model = self.model().eval()
+                model.enable_night_fusion(activation=name)
+                model.eval()
+                model.set_adapter_route('dora')
+                image = torch.randn(1, 3, 64, 64)
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / 'weights.pth'
+                    torch.save(dict(model_state_dict=model.state_dict(), stage='fusion',
+                                    model_name='swin_t_trans', adapter_type='parallel_dora_dora1',
+                                    architecture='swin_man_night_pfa_mdc_v1', output_stride=16,
+                                    fusion_activation=name, dora_rank=2, dora_alpha=2.,
+                                    dora1_rank=3, dora1_alpha=3.), path)
+                    restored = evaluation.build_dual_dora_model(model_args(), path).eval()
+                    restored.set_adapter_route('dora')
+                    self.assertEqual(restored.night_fusion.activation, name)
+                    with torch.inference_mode():
+                        torch.testing.assert_close(restored(image)[0], model(image)[0])
+        with self.assertRaises(ValueError):
+            ResidualNightFusion(activation='invalid')
+
     def test_day_is_identical_and_never_calls_night_modules(self):
         model = self.model().eval()
         image = torch.randn(2, 3, 65, 83)
@@ -205,11 +235,14 @@ class ParallelTrainingTest(unittest.TestCase):
                 fusion_routes.extend(batch[-1])
                 return backward_routed_batch(model, batch, *args)
             with patch('utils.finetune_trainer.backward_routed_batch', side_effect=checked_backward):
-                fusion = train.run_stage(self.args(root, 'fusion', path), 'fusion')
+                fusion_args = self.args(root, 'fusion', path)
+                fusion_args.fusion_activation = 'relu'
+                fusion = train.run_stage(fusion_args, 'fusion')
             self.assertEqual(fusion_routes, ['dora', 'dora'])
             checkpoint = load_training_checkpoint(fusion)
             self.assertEqual(checkpoint['stage'], 'fusion')
             self.assertEqual(checkpoint['output_stride'], 16)
+            self.assertEqual(checkpoint['fusion_activation'], 'relu')
             del checkpoint
             gc.collect()
             joint = train.run_stage(self.args(root, 'joint', fusion), 'joint')
@@ -219,6 +252,8 @@ class ParallelTrainingTest(unittest.TestCase):
             args.joint_epochs = 2
             resumed = train.run_stage(args, 'joint')
             checkpoint = load_training_checkpoint(last)
+            self.assertEqual(checkpoint['fusion_activation'], 'relu')
+            self.assertEqual(checkpoint['config']['fusion_activation'], 'relu')
             self.assertEqual(checkpoint['epoch'], 2)
             self.assertEqual(checkpoint['stage'], 'joint')
             self.assertEqual(len(checkpoint['ranking']), 3)
@@ -237,9 +272,26 @@ class ParallelTrainingTest(unittest.TestCase):
             self.assertEqual({row['route'] for row in rows}, {'dora', 'dora1'})
             self.assertEqual({row['model'] for row in rows}, {'before', 'after'})
             bad = self.args(root, 'joint', resume=last)
+            bad.fusion_activation = 'none'
+            bad.fusion_activation_explicit = True
+            with self.assertRaisesRegex(ValueError, 'fusion_activation'):
+                train.run_stage(bad, 'joint')
+            bad.fusion_activation_explicit = False
             bad.fusion_alpha = .2
             with self.assertRaisesRegex(ValueError, 'fusion_alpha_init'):
                 train.run_stage(bad, 'joint')
+
+    def test_train_py_default_and_cli_override(self):
+        flags = ['train.py', '--stage', 'fusion', '--dora1-checkpoint', 'source.pth']
+        with patch.object(train, 'DEFAULT_FUSION_ACTIVATION', 'none'):
+            with patch('sys.argv', flags):
+                args = train.parse_args()
+            self.assertEqual(args.fusion_activation, 'none')
+            self.assertFalse(args.fusion_activation_explicit)
+            with patch('sys.argv', flags + ['--fusion-activation', 'relu']):
+                args = train.parse_args()
+            self.assertEqual(args.fusion_activation, 'relu')
+            self.assertTrue(args.fusion_activation_explicit)
 
     def test_fusion_forces_night_and_pipeline_passes_best_weights(self):
         with tempfile.TemporaryDirectory() as directory:

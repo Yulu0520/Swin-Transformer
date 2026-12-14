@@ -321,8 +321,8 @@ SAM 把 channel average/max 串接，經無 bias 7×7 Conv 與 sigmoid 再乘回
 `--fd-reduction-ratio`、`--fd-kernel-size` 可改設定，參數量會隨之改變。
 
 實測 Swin-T、DoRA rank=12／DoRA1 rank=8 時：整體 **39,281,471** 參數；
-FD stage 更新 **65,732**（約 **0.1673%**）；fine-tuning 更新 **11,325,441**；
-額外解凍 Common 時更新 **11,358,307**。Common-only／rec=0 的 FD 更新 **32,866**。
+FD stage 聯合更新 **10,997,445**（約 **27.9965%**）；fine-tuning 更新 **11,325,441**；
+額外解凍 Common 時更新 **11,358,307**。Common-only／rec=0 的 FD stage 更新 **10,964,579**（其中 CBAM 為 **32,866**）。
 
 
 | Stage | 更新參數 | 起點 |
@@ -330,13 +330,17 @@ FD stage 更新 **65,732**（約 **0.1673%**）；fine-tuning 更新 **11,325,44
 | baseline | 原始 Swin、Feature Adapter、MAN、head 全部參數 | 原本 ImageNet 初始化流程 |
 | dora | 夜間 DoRA Q/V direction + magnitude | baseline |
 | dora1 | 日間 DoRA1 Q/V direction + magnitude | dora，保留夜間分支 |
-| fd | Common、Unique CBAM | dora1 |
+| fd | Common、Unique CBAM、MAN encoder、regression head | dora1 |
 | finetune | `feature_adapter.*`、`encoder.*`、`reg_layer_0.*` | fd，或保留原本 dora1 流程 |
 
-Stage fd 將 Swin（含 patch/norm/MLP）、Dual DoRA、adapter、MAN/head 設為 frozen/eval，
-只有 FD 為 train。Router frozen/eval，且只用於 mixed validation，**不決定配對訓練路徑**。
-MAN/head 雖然 frozen，forward 仍保留 autograd，讓 density loss 回傳 Common。
+Stage fd 將 Swin（含 patch/norm/MLP）、Dual DoRA、Feature Adapter 設為 frozen/eval，
+FD、MAN encoder、regression head 為 train 並聯合更新；MAN 的 dropout 在訓練時啟用。
+Router frozen/eval，且只用於 mixed validation，**不決定配對訓練路徑**。
+計數 loss 更新 Common、MAN encoder 與 regression head；rec/con 不更新凍結的 Feature Adapter。
+Feature Adapter 保持固定，讓 FD 的輸入與重建參考特徵維持固定表示。
+由於 MAN/head 為日夜共用，即使 day bypass FD，FD stage 仍可能改變白天輸出。
 Optimizer 僅含 `requires_grad=True` 參數；名稱、數量、比例寫入 log。
+FD、MAN 與 head 共用現有 `--fd-lr`（預設 `1e-4`）；需要較保守更新時可降低此值。
 當 reconstruction 權重為 0 時 Unique 額外凍結，避免 Adam weight decay 更新無監督的參數。
 Common-only 不建立 Unique，必須獨立訓練。
 
@@ -388,7 +392,10 @@ Epoch 0 記錄 FD off 與隨機 FD 的三組指標。隨機 FD 只用於顯式�
 完成第一個 epoch 後，以真實 night `MAE + 2×RMSE` 保留 Top-5。
 
 每個 run 使用獨立時間目錄；`best_epoch_*.pth` 包含完整 metadata，`last_checkpoint.tar`
-另含 optimizer、ranking、Python/NumPy/Torch/CUDA/loader RNG。Resume 檢查資料內容、loss/code
+另含 optimizer、ranking、Python/NumPy/Torch/CUDA/loader RNG。
+Config schema v2 記錄可訓練模組 `fd/encoder/reg_layer_0`；舊版 FD-only optimizer checkpoint
+不相容於新的訓練範圍，不能直接 resume，請從 DoRA1 checkpoint 建立新 run；舊模型權重仍可推論。
+Resume 檢查資料內容、loss/code
 指紋、超參數與 router digest，不允許悄悄更換實驗。請保留同 run 的排名權重檔。
 FD metadata 包含架構 `parallel_cbam_v1`、reduction/kernel/common-only、trained、推論模式、route mode。
 原本 baseline、DoRA、DoRA1、finetune 權重與既有 migration 路徑保留；舊 finetune 可繼續用於推論，
@@ -443,7 +450,7 @@ python train.py --stage dora1 --model-name swin_t_trans \
   --dora-rank 12 --dora-alpha 12 --dora1-rank 8 --dora1-alpha 8 \
   --crop-size 256 --batch-size 4 --count-loss-weight 0.005
 
-# Stage 4: paired normal-light data, real night validation; explicit FD stage enables FD
+# Stage 4: jointly train FD + MAN + regression on paired data; fixed Swin/DoRA/feature adapter
 python train.py --stage fd --fd-enabled --model-name swin_t_trans \
   --dora1-checkpoint "$DUAL" --data-dir "$DATA/day" \
   --fd-train-dir "$DATA/day/train" --fd-day-val-dir "$DATA/day/val" \
@@ -558,9 +565,9 @@ trainable count。可另規劃「同樣 paired data、不加 FD、只更新共�
 CBAM 方程與 KL 公式保持一致；退化沿用官方 camera matrices、參數範圍與矩陣正規化行為，
 以獨立程式表達，額外加入 final clamp／finite 檢查，並未聲稱逐 RNG draw 與官方 bitwise 相同。
 官方使用 VGG + 四層 MAN、end-to-end 更新；本專案使用 Swin + Dual DoRA + 原本兩層 MAN，
-先只訓練 FD，再可選共用 head fine-tuning，並保留原本 multibatch cosine 與 count L1。
+先聯合訓練 FD、MAN encoder 與 regression head，再可選 mixed fine-tuning，並保留原本 multibatch cosine 與 count L1。
 Night-only、same_night、凍結策略、候選 LR／epochs 均是本專案實驗設計。
-兩次 sigmoid gating 可能縮小特徵、改變 frozen MAN 輸入分布；DoRA/FD 可能功能重疊；
+兩次 sigmoid gating 可能縮小特徵、改變 MAN 輸入分布；DoRA/FD 可能功能重疊；
 雙 CBAM 與 KL 並不保證完全解耦。尚未驗證真實資料精度、長程穩定性、GPU throughput 或最佳超參數。
 
 本次實作驗證（2026-12-04）：MAN 環境 CPU 執行 `python -m unittest discover -s tests -v`，

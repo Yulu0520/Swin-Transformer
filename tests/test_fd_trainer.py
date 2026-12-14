@@ -100,7 +100,13 @@ class FDTrainerTest(unittest.TestCase):
                 self.assertTrue(torch.equal(value, actual['model_state_dict'][key]), key)
             source = load_training_checkpoint(root / 'source.pth')['model_state_dict']
             for key, value in source.items():
+                if key.startswith(('encoder.', 'reg_layer_0.')):
+                    continue
                 self.assertTrue(torch.equal(value, actual['model_state_dict'][key]), key)
+            for prefix in ('encoder.', 'reg_layer_0.'):
+                self.assertTrue(any(not torch.equal(value, actual['model_state_dict'][key])
+                                    for key, value in source.items() if key.startswith(prefix)), prefix)
+            self.assertEqual(actual['config']['trainable_modules'], ('fd', 'encoder', 'reg_layer_0'))
             self.assertTrue(actual['fd']['trained'])
             for row in actual['ranking']:
                 self.assertAlmostEqual(row['score'], row['mae'] + 2 * row['rmse'])

@@ -1,4 +1,4 @@
-"""Paired FD-only training; frozen decoders stay differentiable with respect to FD."""
+"""Joint paired training of FD, MAN encoder and density head on fixed features."""
 import copy
 import logging
 import os
@@ -103,7 +103,8 @@ class FDTrainer(FineTuneTrainer):
                                'datasets/crowd.py', 'datasets/fd_crowd.py', 'datasets/low_illumination_degrading.py',
                                'utils/fd_trainer.py', 'models/swin_c_multibatch.py',
                                'losses/bay_loss.py', 'losses/count_loss.py', 'losses/post_prob.py')},
-                           schema_version=1)
+                           trainable_modules=('fd', 'encoder', 'reg_layer_0'),
+                           schema_version=2)
         self.config['paired_source'] = ('existing_night' if self.train_data.night_paths is not None
                                         else 'physics_degradation')
         self.config['paired_night_root'] = (os.path.realpath(args.fd_paired_night_dir)
@@ -145,8 +146,9 @@ class FDTrainer(FineTuneTrainer):
         if not args.fd_lambda_rec and self.model.fd.unique is not None:
             self.model.fd.unique.requires_grad_(False)
         trainable = [(n, p) for n, p in self.model.named_parameters() if p.requires_grad]
-        if not trainable or any(not n.startswith('fd.') for n, _ in trainable):
-            raise RuntimeError('FD stage must train only FD parameters')
+        if not trainable or any(not n.startswith(('fd.', 'encoder.', 'reg_layer_0.'))
+                                for n, _ in trainable):
+            raise RuntimeError('FD stage must train only FD, MAN encoder and density head parameters')
         self.trainable_count = sum(p.numel() for _, p in trainable)
         total = sum(p.numel() for p in self.model.parameters())
         for name, parameter in trainable:

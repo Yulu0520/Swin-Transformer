@@ -9,7 +9,7 @@ class FDTrainingTest(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(1)
 
-    def test_frozen_decoder_transmits_density_gradients_and_day_is_unchanged(self):
+    def test_joint_decoder_training_preserves_backbone_and_adapter(self):
         torch.manual_seed(11)
         model = swin_t_trans(pretrained=False)
         model.enable_dual_dora(2, 2., 3, 3., active_route='dora1')
@@ -17,22 +17,26 @@ class FDTrainingTest(unittest.TestCase):
         with torch.no_grad():
             model.reg_layer_0[-1].bias.fill_(2.)
         image = torch.randn(2, 3, 64, 64)
-        with torch.inference_mode():
-            day_before = model(image)[0].clone()
         model.attach_fd()
         model.enable_fd_training()
         model.fd_train_mode()
         self.assertTrue(model.fd.training)
-        for module in (model.backbone_features, model.backbone_norm, model.feature_adapter,
-                       model.encoder, model.reg_layer_0):
+        for module in (model.backbone_features, model.backbone_norm, model.feature_adapter):
             self.assertFalse(module.training)
-        self.assertTrue(all(n.startswith('fd.') for n, p in model.named_parameters() if p.requires_grad))
+        for module in (model.encoder, model.reg_layer_0):
+            self.assertTrue(module.training)
+        prefixes = ('fd.', 'encoder.', 'reg_layer_0.')
+        self.assertTrue(all(n.startswith(prefixes) for n, p in model.named_parameters() if p.requires_grad))
+        updated = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
         frozen = {n: p.detach().clone() for n, p in model.named_parameters() if not p.requires_grad}
         optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=1e-3)
         density, _, normal = model(image, route='dora', fd_training=True)
         density.sum().backward()
         self.assertGreater(sum(p.grad.abs().sum().item() for p in model.fd.common.parameters()), 0)
         self.assertTrue(all(p.grad is None for p in model.fd.unique.parameters()))
+        for module in (model.encoder, model.reg_layer_0):
+            self.assertGreater(sum(p.grad.abs().sum().item() for p in module.parameters()
+                                   if p.grad is not None), 0)
         optimizer.zero_grad(set_to_none=True)
         density, _, normal = model(image, route='dora', fd_training=True)
         low_density, _, low = model(image * .2, route='dora', fd_training=True)
@@ -43,11 +47,9 @@ class FDTrainingTest(unittest.TestCase):
             if name in frozen:
                 self.assertIsNone(parameter.grad, name)
                 self.assertTrue(torch.equal(parameter, frozen[name]), name)
-        model.fd_trained = True
-        model.eval()
-        with torch.inference_mode():
-            self.assertTrue(torch.equal(day_before, model(image, fd_mode='off')[0]))
-            self.assertTrue(torch.equal(day_before, model(image, fd_mode='night_only')[0]))
+        for prefix in ('fd.common.', 'fd.unique.', 'encoder.', 'reg_layer_0.'):
+            self.assertTrue(any(not torch.equal(p, updated[n]) for n, p in model.named_parameters()
+                                if n.startswith(prefix)), prefix)
         self.assertEqual(model.adapter_route, 'dora1')
 
     def test_finetune_only_shared_modules_and_optional_common(self):

@@ -215,14 +215,17 @@ class SwinTransMultiBatch(nn.Module):
         self.fd = FeatureDecomposition(**self.fd_config)
 
     def enable_fd_training(self):
+        """Jointly train FD and the counting decoder on fixed adapter features."""
         if self.fd is None:
             raise ValueError('Attach FD before training')
         self.requires_grad_(False)
-        self.fd.requires_grad_(True)
+        for module in (self.fd, self.encoder, self.reg_layer_0):
+            module.requires_grad_(True)
 
     def fd_train_mode(self):
         self.eval()
-        self.fd.train()
+        for module in (self.fd, self.encoder, self.reg_layer_0):
+            module.train()
 
     def enable_finetune(self, unfreeze_fd=False):
         """Train the shared MAN modules while keeping Swin and adapters fixed."""
